@@ -1850,7 +1850,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Skipped files scattered through the sorted order: unparseable ones
+        // Skipped files scattered through the sorted order: unparsable ones
         // and ones without a unique key.
         for prefix in ["0", "5", "a", "f"] {
             std::fs::write(client.path().join(format!("{prefix}-bad.json")), "{").unwrap();
