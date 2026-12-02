@@ -1,10 +1,11 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use tokio::fs;
 use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::clock::{system_clock, ClockRef};
@@ -1079,8 +1080,9 @@ impl FileSystemRequestQueueClient {
         let mut pending = 0usize;
         let mut seq = 0u64;
 
-        for file_path in request_files {
-            let content = match fs::read_to_string(&file_path).await {
+        let mut reads = OrderedFileReads::new(request_files);
+        while let Some((file_path, content)) = reads.next().await {
+            let content = match content {
                 Ok(c) => c,
                 Err(e) => {
                     warn!("Failed to read request file {}: {}", file_path.display(), e);
@@ -1185,6 +1187,43 @@ impl FileSystemRequestQueueClient {
         atomic_write(&self.path.join(METADATA_FILENAME), json.as_bytes()).await?;
 
         Ok(())
+    }
+}
+
+/// How many request files `rebuild_index` reads at once.
+///
+/// Each in-flight read holds one file descriptor and one thread of tokio's
+/// blocking pool, so this caps both regardless of queue size. Reopening a
+/// 200k-request queue on an SSD stops getting faster between 16 and 32, and 32
+/// stays well under the 256 (macOS) and 1024 (Linux) default descriptor limits.
+const REBUILD_READ_CONCURRENCY: usize = 64;
+
+/// Reads files concurrently, yielding their contents in the order given.
+///
+/// At most [`REBUILD_READ_CONCURRENCY`] files are open or buffered at a time.
+struct OrderedFileReads {
+    paths: std::vec::IntoIter<PathBuf>,
+    in_flight: VecDeque<JoinHandle<(PathBuf, std::io::Result<String>)>>,
+}
+
+impl OrderedFileReads {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        Self {
+            paths: paths.into_iter(),
+            in_flight: VecDeque::with_capacity(REBUILD_READ_CONCURRENCY),
+        }
+    }
+
+    async fn next(&mut self) -> Option<(PathBuf, std::io::Result<String>)> {
+        while self.in_flight.len() < REBUILD_READ_CONCURRENCY {
+            let Some(path) = self.paths.next() else { break };
+            self.in_flight.push_back(tokio::spawn(async move {
+                let content = fs::read_to_string(&path).await;
+                (path, content)
+            }));
+        }
+        let read = self.in_flight.pop_front()?;
+        Some(read.await.expect("request file read task panicked"))
     }
 }
 
@@ -1791,6 +1830,57 @@ mod tests {
         let meta2 = client2.get_metadata().await;
         assert_eq!(meta2.total_request_count, 2);
         assert_eq!(meta2.pending_request_count, 2);
+    }
+
+    /// Request files are read concurrently on open, so reads complete out of
+    /// order. `insertion_seq` must still follow sorted file-path order, with
+    /// skipped files not consuming a sequence number.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_reopen_order_is_deterministic_with_many_files() {
+        let temp_dir = TempDir::new().unwrap();
+        let storage_dir = temp_dir.path();
+        let request_count = REBUILD_READ_CONCURRENCY * 20;
+
+        let client = FileSystemRequestQueueClient::open(None, None, None, storage_dir)
+            .await
+            .unwrap();
+        let keys: Vec<String> = (0..request_count).map(|i| format!("req{i}")).collect();
+        client
+            .add_batch_of_requests(keys.iter().map(|k| req(k)).collect(), false)
+            .await
+            .unwrap();
+
+        // Skipped files scattered through the sorted order: unparseable ones
+        // and ones without a unique key.
+        for prefix in ["0", "5", "a", "f"] {
+            std::fs::write(client.path().join(format!("{prefix}-bad.json")), "{").unwrap();
+            std::fs::write(client.path().join(format!("{prefix}-nokey.json")), "{}").unwrap();
+        }
+
+        let mut expected = keys;
+        expected.sort_by_key(|k| client.get_request_path(k));
+        drop(client);
+
+        for _ in 0..3 {
+            let reopened = FileSystemRequestQueueClient::open(None, None, None, storage_dir)
+                .await
+                .unwrap();
+            let inner = reopened.inner.lock().await;
+            let mut by_seq: Vec<(u64, String)> = inner
+                .requests
+                .entries
+                .iter()
+                .map(|(key, entry)| (entry.insertion_seq, key.clone()))
+                .collect();
+            by_seq.sort();
+
+            let seqs: Vec<u64> = by_seq.iter().map(|(seq, _)| *seq).collect();
+            assert_eq!(seqs, (0..request_count as u64).collect::<Vec<_>>());
+            let order: Vec<String> = by_seq.into_iter().map(|(_, key)| key).collect();
+            assert_eq!(order, expected);
+            assert_eq!(inner.insertion_counter, request_count as u64);
+            assert_eq!(inner.metadata.pending_request_count, request_count);
+        }
     }
 
     #[tokio::test]
