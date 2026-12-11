@@ -53,13 +53,13 @@ jobs:
       name: npm
       deployment: false
     permissions:
-      contents: write
+      contents: read
+      id-token: write # Required to get the app token.
     outputs:
       release_commit_sha: ${{ steps.commit.outputs.commit_long_sha }}
     steps:
       - uses: actions/checkout@v6
         with:
-          token: ${{ secrets.APIFY_SERVICE_ACCOUNT_GITHUB_TOKEN }}
           fetch-depth: 0
 
       - name: Set up Node.js
@@ -84,13 +84,21 @@ jobs:
           write-mode: overwrite
           contents: ${{ needs.release_metadata.outputs.changelog }}
 
+      - name: Get Open Source Release Bot token
+        id: app-token
+        uses: apify/actions/get-github-app-token@v1.15.0
+        with:
+          app: apify-open-source-release-bot
+          permissions: |
+            contents: write
+
       - name: Commit changes
         id: commit
         uses: apify/actions/signed-commit@v1.2.0
         with:
           message: "chore(release): Set pre-release version to ${{ needs.release_metadata.outputs.prerelease_version }} and update changelog [skip ci]"
           pull: "--rebase --autostash"
-          github-token: ${{ secrets.APIFY_SERVICE_ACCOUNT_GITHUB_TOKEN }}
+          github-token: ${{ steps.app-token.outputs.token }}
 
   publish:
     name: Publish pre-release to npm
@@ -100,8 +108,16 @@ jobs:
       name: npm
       deployment: false
     permissions:
-      actions: write # Required to dispatch publish_to_npm.yaml.
+      id-token: write # Required to get the app token.
     steps:
+      - name: Get Open Source Release Bot token
+        id: app-token
+        uses: apify/actions/get-github-app-token@v1.15.0
+        with:
+          app: apify-open-source-release-bot
+          permissions: |
+            actions: write
+
       # Pre-releases are published under the "next" dist-tag via the single
       # npm-OIDC-trusted workflow. No GitHub release is created for pre-releases.
       - name: Publish to npm
@@ -113,4 +129,4 @@ jobs:
               "ref": "${{ needs.update_changelog.outputs.release_commit_sha }}",
               "tag": "next"
             }
-          token: ${{ secrets.APIFY_SERVICE_ACCOUNT_GITHUB_TOKEN }}
+          token: ${{ steps.app-token.outputs.token }}
