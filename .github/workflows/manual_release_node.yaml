@@ -1,8 +1,7 @@
 name: Node release
 
 permissions:
-  contents: write
-  actions: write # Required to dispatch publish_to_npm.yaml.
+  contents: read
 
 on:
   workflow_dispatch:
@@ -66,12 +65,14 @@ jobs:
     environment:
       name: npm
       deployment: false
+    permissions:
+      contents: read
+      id-token: write # Required to get the app token.
     outputs:
       release_commit_sha: ${{ steps.commit.outputs.commit_long_sha }}
     steps:
       - uses: actions/checkout@v6
         with:
-          token: ${{ secrets.APIFY_SERVICE_ACCOUNT_GITHUB_TOKEN }}
           fetch-depth: 0
 
       - name: Set up Node.js
@@ -97,13 +98,21 @@ jobs:
           write-mode: overwrite
           contents: ${{ needs.release_metadata.outputs.changelog }}
 
+      - name: Get Open Source Release Bot token
+        id: app-token
+        uses: apify/actions/get-github-app-token@v1.15.0
+        with:
+          app: apify-open-source-release-bot
+          permissions: |
+            contents: write
+
       - name: Commit changes
         id: commit
         uses: apify/actions/signed-commit@v1.2.0
         with:
           message: "chore(release): Set package version to ${{ needs.release_metadata.outputs.package_version }}${{ needs.release_metadata.outputs.is_prerelease == 'true' && '' || ' and update changelog' }} [skip ci]"
           pull: "--rebase --autostash"
-          github-token: ${{ secrets.APIFY_SERVICE_ACCOUNT_GITHUB_TOKEN }}
+          github-token: ${{ steps.app-token.outputs.token }}
 
   github_release:
     name: GitHub release
@@ -116,12 +125,21 @@ jobs:
     environment:
       name: npm
       deployment: false
-    env:
-      GITHUB_TOKEN: ${{ secrets.APIFY_SERVICE_ACCOUNT_GITHUB_TOKEN }}
+    permissions:
+      id-token: write # Required to get the app token.
     steps:
+      - name: Get Open Source Release Bot token
+        id: app-token
+        uses: apify/actions/get-github-app-token@v1.15.0
+        with:
+          app: apify-open-source-release-bot
+          permissions: |
+            contents: write
+
       - name: Create release
         uses: softprops/action-gh-release@v3.0.4
         with:
+          token: ${{ steps.app-token.outputs.token }}
           tag_name: ${{ needs.release_metadata.outputs.tag_name }}
           name: ${{ needs.release_metadata.outputs.version_number }}
           target_commitish: ${{ needs.update_changelog.outputs.release_commit_sha }}
@@ -134,7 +152,17 @@ jobs:
     environment:
       name: npm
       deployment: false
+    permissions:
+      id-token: write # Required to get the app token.
     steps:
+      - name: Get Open Source Release Bot token
+        id: app-token
+        uses: apify/actions/get-github-app-token@v1.15.0
+        with:
+          app: apify-open-source-release-bot
+          permissions: |
+            actions: write
+
       # Publishing happens in the single npm-OIDC-trusted workflow, dispatched
       # against the freshly bumped commit.
       - name: Publish to npm
@@ -146,4 +174,4 @@ jobs:
               "ref": "${{ needs.update_changelog.outputs.release_commit_sha }}",
               "tag": "${{ needs.release_metadata.outputs.npm_dist_tag }}"
             }
-          token: ${{ secrets.APIFY_SERVICE_ACCOUNT_GITHUB_TOKEN }}
+          token: ${{ steps.app-token.outputs.token }}
