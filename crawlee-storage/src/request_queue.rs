@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use tokio::fs;
 use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
+use tokio::task::{spawn_blocking, JoinHandle};
 use tracing::warn;
 
 use crate::clock::{system_clock, ClockRef};
@@ -1194,8 +1194,10 @@ impl FileSystemRequestQueueClient {
 ///
 /// Each in-flight read holds one file descriptor and one thread of tokio's
 /// blocking pool, so this caps both regardless of queue size. Reopening a
-/// 200k-request queue on an SSD stops getting faster between 16 and 32, and 32
-/// stays well under the 256 (macOS) and 1024 (Linux) default descriptor limits.
+/// 200k-request queue on a local SSD stops getting faster around 16, and 32 and
+/// 64 measured about the same. We keep 64 as headroom for storage with slower
+/// reads, which that benchmark does not cover. It stays well under the 256
+/// (macOS) and 1024 (Linux) default descriptor limits.
 const REBUILD_READ_CONCURRENCY: usize = 64;
 
 /// Reads files concurrently, yielding their contents in the order given.
@@ -1217,8 +1219,8 @@ impl OrderedFileReads {
     async fn next(&mut self) -> Option<(PathBuf, std::io::Result<String>)> {
         while self.in_flight.len() < REBUILD_READ_CONCURRENCY {
             let Some(path) = self.paths.next() else { break };
-            self.in_flight.push_back(tokio::spawn(async move {
-                let content = fs::read_to_string(&path).await;
+            self.in_flight.push_back(spawn_blocking(move || {
+                let content = std::fs::read_to_string(&path);
                 (path, content)
             }));
         }
