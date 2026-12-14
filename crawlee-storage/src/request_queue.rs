@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -44,6 +45,90 @@ struct RequestEntry {
     insertion_seq: u64,
 }
 
+/// Sort key of a pending request: `(order_no, insertion_seq, unique_key)`.
+type PendingKey = (i64, u64, String);
+
+/// In-memory index of every known request.
+///
+/// `pending` holds exactly the entries whose `order_no` is `Some`, ordered so
+/// a fetch never has to sort. Fields are private to the methods below so the
+/// two collections cannot drift apart.
+#[derive(Default)]
+struct RequestIndex {
+    entries: HashMap<String, RequestEntry>,
+    pending: BTreeSet<PendingKey>,
+}
+
+impl RequestIndex {
+    fn get(&self, unique_key: &str) -> Option<&RequestEntry> {
+        self.entries.get(unique_key)
+    }
+
+    fn contains_key(&self, unique_key: &str) -> bool {
+        self.entries.contains_key(unique_key)
+    }
+
+    fn insert(&mut self, unique_key: String, entry: RequestEntry) {
+        self.remove(&unique_key);
+        if let Some(order_no) = entry.order_no {
+            self.pending
+                .insert((order_no, entry.insertion_seq, unique_key.clone()));
+        }
+        self.entries.insert(unique_key, entry);
+    }
+
+    /// Update the `order_no` of an indexed request. Unknown keys are ignored.
+    fn set_order_no(&mut self, unique_key: &str, order_no: Option<i64>) {
+        if let Some(entry) = self.entries.get(unique_key) {
+            let insertion_seq = entry.insertion_seq;
+            self.insert(
+                unique_key.to_string(),
+                RequestEntry {
+                    order_no,
+                    insertion_seq,
+                },
+            );
+        }
+    }
+
+    fn remove(&mut self, unique_key: &str) {
+        if let Some(entry) = self.entries.remove(unique_key) {
+            if let Some(order_no) = entry.order_no {
+                self.pending
+                    .remove(&(order_no, entry.insertion_seq, unique_key.to_string()));
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.pending.clear();
+    }
+
+    /// Whether any request is unhandled, locked ones included.
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// The first unlocked pending request after `cursor`, ascending by
+    /// `(order_no, insertion_seq)`.
+    ///
+    /// Unlocked means `-now <= order_no <= now`. Locked requests sit outside
+    /// that range on both sides: locked regulars above `now`, locked forefront
+    /// ones below `-now`.
+    fn next_unlocked(&self, cursor: Option<&PendingKey>, now: i64) -> Option<&PendingKey> {
+        let first = (now.saturating_neg(), 0, String::new());
+        let lower = match cursor {
+            Some(key) => Bound::Excluded(key),
+            None => Bound::Included(&first),
+        };
+        self.pending
+            .range((lower, Bound::Unbounded))
+            .next()
+            .filter(|(order_no, _, _)| *order_no <= now)
+    }
+}
+
 #[derive(Clone)]
 struct HeldRequestLock {
     unique_key: String,
@@ -54,9 +139,9 @@ struct HeldRequestLock {
 struct InnerState {
     metadata: RequestQueueMetadata,
     /// unique_key -> entry. The authoritative lock state lives in the request
-    /// file on disk; this map is a fast index that is kept in sync and
+    /// file on disk; this is a fast index that is kept in sync and
     /// re-read from disk when lock state matters.
-    requests: HashMap<String, RequestEntry>,
+    requests: RequestIndex,
     /// request_id -> lock acquired by this client instance. The exact persisted
     /// orderNo is retained so a stale consumer cannot prolong a lock that
     /// expired and was subsequently acquired by another client.
@@ -188,7 +273,7 @@ impl FileSystemRequestQueueClient {
         let client = Self {
             inner: Mutex::new(InnerState {
                 metadata,
-                requests: HashMap::new(),
+                requests: RequestIndex::default(),
                 held_locks: HashMap::new(),
                 insertion_counter: 0,
                 lock_millis: DEFAULT_LOCK_MILLIS,
@@ -442,134 +527,122 @@ impl FileSystemRequestQueueClient {
     /// `listAndLockHead` model.
     ///
     /// Candidate order mirrors JS `requestKeyIterator`: forefront ids first
-    /// (in reverse/LIFO insertion order), then regular requests by ascending
-    /// `orderNo` with a stable `insertion_seq` tie-break.
+    /// (in reverse/LIFO insertion order), then every other unlocked request by
+    /// ascending `orderNo` with a stable `insertion_seq` tie-break.
     pub async fn fetch_next_request(&self) -> Result<Option<Value>> {
         let mut inner = self.inner.lock().await;
 
         let now = self.clock.now().timestamp_millis();
         let lock_millis = inner.lock_millis;
 
-        let candidates = self.ordered_candidate_keys(&inner);
+        // Keys already tried in this call, so a request that is both in the
+        // forefront list and the ordered index is read at most once.
+        let mut tried: HashSet<String> = HashSet::new();
 
-        for unique_key in candidates {
-            let file_path = self.get_request_path(&unique_key);
+        // Forefront ids, most-recently-added first (LIFO), as JS does.
+        for position in (0..inner.metadata.forefront_request_ids.len()).rev() {
+            let unique_key = &inner.metadata.forefront_request_ids[position];
+            let unlocked = inner
+                .requests
+                .get(unique_key)
+                .and_then(|entry| entry.order_no)
+                .is_some_and(|n| !Self::is_locked_order(n, now));
+            if !unlocked || tried.contains(unique_key) {
+                continue;
+            }
+            let unique_key = unique_key.clone();
+            tried.insert(unique_key.clone());
+            if let Some(request) = self
+                .try_lock_candidate(&mut inner, &unique_key, now, lock_millis)
+                .await?
+            {
+                return Ok(Some(request));
+            }
+        }
 
-            // Re-read the file: it is the source of truth for the lock. Another
-            // consumer may have locked or handled it since we last indexed.
-            let mut request: Value = match fs::read_to_string(&file_path).await {
-                Ok(content) => match serde_json::from_str(&content) {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                },
-                Err(_) => {
-                    // File vanished — drop from index and move on.
-                    inner.requests.remove(&unique_key);
-                    continue;
-                }
-            };
-
-            let disk_order = Self::read_order_no(&request);
-
-            // Handled or locked on disk (by us-stale or a foreign consumer)?
-            match disk_order {
-                None => {
-                    // Handled elsewhere — sync the index.
-                    if let Some(entry) = inner.requests.get_mut(&unique_key) {
-                        entry.order_no = None;
-                    }
-                    continue;
-                }
-                Some(n) if Self::is_locked_order(n, now) => {
-                    // Locked elsewhere — sync the index and skip.
-                    if let Some(entry) = inner.requests.get_mut(&unique_key) {
-                        entry.order_no = Some(n);
-                    }
-                    continue;
-                }
-                Some(n) => {
-                    // Fetchable. Lock it: push |orderNo| into the future,
-                    // preserving sign (forefront stays forefront). This is the
-                    // v3 model — the lock lives in orderNo itself.
-                    let sign = if n > 0 { 1 } else { -1 };
-                    let locked = (now + lock_millis) * sign;
-
-                    if let Value::Object(ref mut map) = request {
-                        map.insert("orderNo".to_string(), Value::Number(locked.into()));
-                    }
-                    let json = json_dumps(&request)?;
-                    atomic_write(&file_path, json.as_bytes()).await?;
-
-                    if let Some(entry) = inner.requests.get_mut(&unique_key) {
-                        entry.order_no = Some(locked);
-                    }
-
-                    inner.metadata.base.accessed_at = self.clock.now();
-                    let meta_json = json_dumps_value(&inner.metadata)?;
-                    atomic_write(&self.path.join(METADATA_FILENAME), meta_json.as_bytes()).await?;
-
-                    let request_id = unique_key_to_request_id(&unique_key);
-                    inner.held_locks.insert(
-                        request_id,
-                        HeldRequestLock {
-                            unique_key: unique_key.clone(),
-                            order_no: locked,
-                        },
-                    );
-
-                    // Strip the queue-owned lock field before handing the
-                    // request to the caller; we persisted the locked orderNo to
-                    // disk above. The caller hands the request back to
-                    // mark_request_as_handled/reclaim_request, which re-derive
-                    // these fields from uniqueKey, so the round-trip is safe.
-                    Self::strip_queue_internals(&mut request);
+        // Everything else, ascending. A candidate that turns out to be handled
+        // or locked on disk is re-indexed by `try_lock_candidate`, so the walk
+        // resumes from a cursor instead of holding an iterator.
+        let mut cursor: Option<PendingKey> = None;
+        while let Some(key) = inner.requests.next_unlocked(cursor.as_ref(), now).cloned() {
+            if tried.insert(key.2.clone()) {
+                if let Some(request) = self
+                    .try_lock_candidate(&mut inner, &key.2, now, lock_millis)
+                    .await?
+                {
                     return Ok(Some(request));
                 }
             }
+            cursor = Some(key);
         }
 
         Ok(None)
     }
 
-    /// Compute the candidate fetch order: forefront ids first (reverse/LIFO),
-    /// then unhandled, unlocked regular requests ordered by `(order_no,
-    /// insertion_seq)`. Deduplicated. Mirrors JS `requestKeyIterator`.
-    fn ordered_candidate_keys(&self, inner: &InnerState) -> Vec<String> {
-        let now = self.clock.now().timestamp_millis();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut out: Vec<String> = Vec::new();
+    /// Re-read a fetch candidate from disk and lock it if it is still
+    /// fetchable there. Returns `None`, with the index synced to what the file
+    /// says, when another consumer handled, locked or removed it.
+    async fn try_lock_candidate(
+        &self,
+        inner: &mut InnerState,
+        unique_key: &str,
+        now: i64,
+        lock_millis: i64,
+    ) -> Result<Option<Value>> {
+        let file_path = self.get_request_path(unique_key);
 
-        // Forefront ids, most-recently-added first (LIFO), as JS does.
-        for key in inner.metadata.forefront_request_ids.iter().rev() {
-            if !seen.insert(key.clone()) {
-                continue;
+        // The file is the source of truth for the lock.
+        let mut request: Value = match fs::read_to_string(&file_path).await {
+            Ok(content) => match serde_json::from_str(&content) {
+                Ok(v) => v,
+                Err(_) => return Ok(None),
+            },
+            Err(_) => {
+                // File vanished — drop from index and move on.
+                inner.requests.remove(unique_key);
+                return Ok(None);
             }
-            if let Some(entry) = inner.requests.get(key) {
-                if matches!(entry.order_no, Some(n) if !Self::is_locked_order(n, now)) {
-                    out.push(key.clone());
-                }
+        };
+
+        let order_no = match Self::read_order_no(&request) {
+            Some(n) if !Self::is_locked_order(n, now) => n,
+            // Handled or locked elsewhere — sync the index and skip.
+            disk_order => {
+                inner.requests.set_order_no(unique_key, disk_order);
+                return Ok(None);
             }
+        };
+
+        // Lock it: push |orderNo| into the future, preserving sign (forefront
+        // stays forefront). This is the v3 model — the lock lives in orderNo.
+        let sign = if order_no > 0 { 1 } else { -1 };
+        let locked = (now + lock_millis) * sign;
+
+        if let Value::Object(ref mut map) = request {
+            map.insert("orderNo".to_string(), Value::Number(locked.into()));
         }
+        let json = json_dumps(&request)?;
+        atomic_write(&file_path, json.as_bytes()).await?;
 
-        // Regular requests: ascending orderNo, stable insertion_seq tie-break.
-        let mut regulars: Vec<(&String, i64, u64)> = inner
-            .requests
-            .iter()
-            .filter_map(|(key, entry)| match entry.order_no {
-                Some(n) if !Self::is_locked_order(n, now) && !seen.contains(key) => {
-                    Some((key, n, entry.insertion_seq))
-                }
-                _ => None,
-            })
-            .collect();
-        regulars.sort_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)));
-        for (key, _, _) in regulars {
-            if seen.insert(key.clone()) {
-                out.push(key.clone());
-            }
-        }
+        inner.requests.set_order_no(unique_key, Some(locked));
 
-        out
+        inner.metadata.base.accessed_at = self.clock.now();
+        let meta_json = json_dumps_value(&inner.metadata)?;
+        atomic_write(&self.path.join(METADATA_FILENAME), meta_json.as_bytes()).await?;
+
+        inner.held_locks.insert(
+            unique_key_to_request_id(unique_key),
+            HeldRequestLock {
+                unique_key: unique_key.to_string(),
+                order_no: locked,
+            },
+        );
+
+        // Strip the queue-owned lock field before handing the request to the
+        // caller. mark_request_as_handled/reclaim_request re-derive it from
+        // uniqueKey, so the round-trip is safe.
+        Self::strip_queue_internals(&mut request);
+        Ok(Some(request))
     }
 
     /// Mark a request as handled.
@@ -755,10 +828,7 @@ impl FileSystemRequestQueueClient {
         let mut inner = self.inner.lock().await;
         let now = self.clock.now().timestamp_millis();
 
-        let has_fetchable = inner.requests.values().any(|e| match e.order_no {
-            Some(n) => !Self::is_locked_order(n, now),
-            None => false,
-        });
+        let has_fetchable = inner.requests.next_unlocked(None, now).is_some();
 
         // Best-effort accessed_at bump (is_empty returns bool, not Result — so
         // any write error is ignored).
@@ -778,9 +848,8 @@ impl FileSystemRequestQueueClient {
     pub async fn is_finished(&self) -> bool {
         let inner = self.inner.lock().await;
         // Any request with a non-null orderNo is still outstanding (pending or
-        // locked). Only when every request is handled (orderNo == None) is the
-        // queue finished.
-        !inner.requests.values().any(|e| e.order_no.is_some())
+        // locked). Only when every request is handled is the queue finished.
+        !inner.requests.has_pending()
     }
 
     /// Hint how long a fetched request should stay locked.
@@ -842,9 +911,7 @@ impl FileSystemRequestQueueClient {
             || !Self::is_locked_order(held.order_no, now)
         {
             inner.held_locks.remove(request_id);
-            if let Some(entry) = inner.requests.get_mut(&held.unique_key) {
-                entry.order_no = disk_order;
-            }
+            inner.requests.set_order_no(&held.unique_key, disk_order);
             return Ok(false);
         }
 
@@ -865,9 +932,9 @@ impl FileSystemRequestQueueClient {
         }
         atomic_write(&file_path, json_dumps(&request)?.as_bytes()).await?;
 
-        if let Some(entry) = inner.requests.get_mut(&held.unique_key) {
-            entry.order_no = Some(extended);
-        }
+        inner
+            .requests
+            .set_order_no(&held.unique_key, Some(extended));
         inner.held_locks.insert(
             request_id.to_string(),
             HeldRequestLock {
@@ -1124,6 +1191,7 @@ impl FileSystemRequestQueueClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::Clock;
     use tempfile::TempDir;
 
     fn req(unique_key: &str) -> Value {
@@ -2406,5 +2474,323 @@ mod tests {
         assert_eq!(meta["totalRequestCount"], 1);
         assert_eq!(meta["pendingRequestCount"], 0);
         assert_eq!(meta["handledRequestCount"], 1);
+    }
+
+    // ─── Ordered pending index ──────────────────────────────────────────────
+
+    const TEST_LOCK_MILLIS: i64 = 185_000;
+
+    async fn open_shared(
+        dir: &Path,
+        clock: &std::sync::Arc<crate::clock::TestClock>,
+    ) -> FileSystemRequestQueueClient {
+        let client = FileSystemRequestQueueClient::open_with_clock(
+            None,
+            None,
+            None,
+            dir,
+            clock.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+        client
+            .set_expected_request_processing_time(chrono::Duration::milliseconds(TEST_LOCK_MILLIS))
+            .await;
+        client
+    }
+
+    async fn fetch_key(client: &FileSystemRequestQueueClient) -> Option<String> {
+        let request = client.fetch_next_request().await.unwrap()?;
+        Some(request["uniqueKey"].as_str().unwrap().to_string())
+    }
+
+    /// The ordered index must hold exactly the unhandled entries of the map.
+    async fn assert_index_in_sync(client: &FileSystemRequestQueueClient) {
+        let inner = client.inner.lock().await;
+        let expected: BTreeSet<PendingKey> = inner
+            .requests
+            .entries
+            .iter()
+            .filter_map(|(key, entry)| Some((entry.order_no?, entry.insertion_seq, key.clone())))
+            .collect();
+        assert_eq!(inner.requests.pending, expected);
+    }
+
+    /// Reference fetch order: the full scan and sort the ordered index replaced.
+    fn scan_and_sort_order(inner: &InnerState, now: i64) -> Vec<String> {
+        let unlocked = |entry: &RequestEntry| {
+            entry
+                .order_no
+                .filter(|n| !FileSystemRequestQueueClient::is_locked_order(*n, now))
+        };
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for key in inner.metadata.forefront_request_ids.iter().rev() {
+            if seen.insert(key.clone())
+                && inner.requests.entries.get(key).and_then(unlocked).is_some()
+            {
+                out.push(key.clone());
+            }
+        }
+        let mut rest: Vec<(i64, u64, &String)> = inner
+            .requests
+            .entries
+            .iter()
+            .filter(|(key, _)| !seen.contains(*key))
+            .filter_map(|(key, entry)| Some((unlocked(entry)?, entry.insertion_seq, key)))
+            .collect();
+        rest.sort();
+        out.extend(rest.into_iter().map(|(_, _, key)| key.clone()));
+        out
+    }
+
+    /// What `fetch_next_request` must return: the first key of the reference
+    /// order that is still fetchable according to its file on disk.
+    async fn expected_fetch(client: &FileSystemRequestQueueClient, now: i64) -> Option<String> {
+        let inner = client.inner.lock().await;
+        scan_and_sort_order(&inner, now).into_iter().find(|key| {
+            std::fs::read_to_string(client.get_request_path(key))
+                .ok()
+                .and_then(|content| serde_json::from_str::<Value>(&content).ok())
+                .and_then(|request| FileSystemRequestQueueClient::read_order_no(&request))
+                .is_some_and(|n| !FileSystemRequestQueueClient::is_locked_order(n, now))
+        })
+    }
+
+    /// A locked forefront request has the lowest `orderNo` in the queue. It
+    /// must not hide the unlocked requests that sort after it.
+    #[tokio::test]
+    async fn test_locked_forefront_request_does_not_block_regular_requests() {
+        let temp_dir = TempDir::new().unwrap();
+        let clock = std::sync::Arc::new(crate::clock::TestClock::new());
+        let client = open_shared(temp_dir.path(), &clock).await;
+
+        client
+            .add_batch_of_requests(vec![req("r1"), req("r2")], false)
+            .await
+            .unwrap();
+        client
+            .add_batch_of_requests(vec![req("f1")], true)
+            .await
+            .unwrap();
+
+        assert_eq!(fetch_key(&client).await.as_deref(), Some("f1"));
+        assert!(!client.is_empty().await);
+        assert_eq!(fetch_key(&client).await.as_deref(), Some("r1"));
+        assert_eq!(fetch_key(&client).await.as_deref(), Some("r2"));
+        assert_eq!(fetch_key(&client).await, None);
+        assert!(client.is_empty().await);
+        assert!(!client.is_finished().await);
+        assert_index_in_sync(&client).await;
+
+        // Once the locks expire the forefront request is first again.
+        clock.advance(chrono::Duration::milliseconds(TEST_LOCK_MILLIS + 1000));
+        assert!(!client.is_empty().await);
+        assert_eq!(fetch_key(&client).await.as_deref(), Some("f1"));
+        assert_index_in_sync(&client).await;
+    }
+
+    /// Forefront requests missing from `forefrontRequestIds` (a queue written
+    /// by another client, or a metadata write lost in a crash) still come
+    /// before regular requests, most recently added first.
+    #[tokio::test]
+    async fn test_forefront_requests_missing_from_forefront_list() {
+        let temp_dir = TempDir::new().unwrap();
+        let clock = std::sync::Arc::new(crate::clock::TestClock::new());
+        let client = open_shared(temp_dir.path(), &clock).await;
+
+        client
+            .add_batch_of_requests(vec![req("r1")], false)
+            .await
+            .unwrap();
+        for key in ["f1", "f2"] {
+            clock.advance(chrono::Duration::milliseconds(10));
+            client
+                .add_batch_of_requests(vec![req(key)], true)
+                .await
+                .unwrap();
+        }
+
+        let mut metadata: Value =
+            serde_json::from_str(&std::fs::read_to_string(client.metadata_path()).unwrap())
+                .unwrap();
+        metadata["forefrontRequestIds"] = serde_json::json!([]);
+        std::fs::write(client.metadata_path(), metadata.to_string()).unwrap();
+
+        let reopened = open_shared(temp_dir.path(), &clock).await;
+        assert!(reopened
+            .get_metadata()
+            .await
+            .forefront_request_ids
+            .is_empty());
+        assert_index_in_sync(&reopened).await;
+
+        // `f2` is locked after the first fetch and then sorts before `f1`.
+        assert_eq!(fetch_key(&reopened).await.as_deref(), Some("f2"));
+        assert_eq!(fetch_key(&reopened).await.as_deref(), Some("f1"));
+        assert_eq!(fetch_key(&reopened).await.as_deref(), Some("r1"));
+        assert_eq!(fetch_key(&reopened).await, None);
+        assert_index_in_sync(&reopened).await;
+    }
+
+    /// Requests handled or locked on disk by another consumer are skipped, and
+    /// the skip leaves the ordered index agreeing with the files.
+    #[tokio::test]
+    async fn test_index_follows_requests_changed_on_disk_by_another_consumer() {
+        let temp_dir = TempDir::new().unwrap();
+        let clock = std::sync::Arc::new(crate::clock::TestClock::new());
+        let client_a = open_shared(temp_dir.path(), &clock).await;
+        // Distinct timestamps, so the order survives client B's index rebuild.
+        for key in ["a", "b", "c", "d"] {
+            clock.advance(chrono::Duration::milliseconds(10));
+            client_a
+                .add_batch_of_requests(vec![req(key)], false)
+                .await
+                .unwrap();
+        }
+
+        let client_b = open_shared(temp_dir.path(), &clock).await;
+        assert_eq!(fetch_key(&client_b).await.as_deref(), Some("a"));
+        let b = client_b.fetch_next_request().await.unwrap().unwrap();
+        client_b.mark_request_as_handled(b).await.unwrap();
+        std::fs::remove_file(client_a.get_request_path("c")).unwrap();
+
+        // `a` is locked, `b` handled and `c` gone, all behind client A's back.
+        assert!(!client_a.is_empty().await);
+        assert_eq!(fetch_key(&client_a).await.as_deref(), Some("d"));
+        assert_index_in_sync(&client_a).await;
+        assert!(client_a.is_empty().await);
+        assert!(!client_a.is_finished().await);
+        {
+            let inner = client_a.inner.lock().await;
+            let pending: Vec<&str> = inner
+                .requests
+                .pending
+                .iter()
+                .map(|(_, _, key)| key.as_str())
+                .collect();
+            assert_eq!(pending, ["a", "d"]);
+        }
+
+        // The synced lock on `a` expires like any other.
+        clock.advance(chrono::Duration::milliseconds(TEST_LOCK_MILLIS + 1000));
+        let a = client_a.fetch_next_request().await.unwrap().unwrap();
+        assert_eq!(a["uniqueKey"], "a");
+        client_a.mark_request_as_handled(a).await.unwrap();
+        client_a.mark_request_as_handled(req("d")).await.unwrap();
+        assert!(client_a.is_finished().await);
+        assert_index_in_sync(&client_a).await;
+    }
+
+    /// Drive two consumers of one queue through a long pseudo-random mix of
+    /// operations. Every fetch must match the reference order, and the ordered
+    /// index must agree with the entry map after every step.
+    #[tokio::test]
+    async fn test_ordered_index_matches_scan_and_sort_under_random_operations() {
+        let temp_dir = TempDir::new().unwrap();
+        let clock = std::sync::Arc::new(crate::clock::TestClock::new());
+        let mut clients = vec![
+            open_shared(temp_dir.path(), &clock).await,
+            open_shared(temp_dir.path(), &clock).await,
+        ];
+        let mut held: Vec<Vec<Value>> = vec![Vec::new(), Vec::new()];
+
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound) as usize
+        };
+
+        let mut next_key = 0;
+        let mut fetched = 0;
+        for _ in 0..600 {
+            let who = random(2);
+            let client = &clients[who];
+            match random(12) {
+                0 | 1 => {
+                    let batch = (0..=random(3))
+                        .map(|_| {
+                            next_key += 1;
+                            req(&format!("k{next_key}"))
+                        })
+                        .collect();
+                    let forefront = random(3) == 0;
+                    client
+                        .add_batch_of_requests(batch, forefront)
+                        .await
+                        .unwrap();
+                }
+                // Forefront add of a key that may already exist.
+                2 if next_key > 0 => {
+                    let key = format!("k{}", 1 + random(next_key));
+                    client
+                        .add_batch_of_requests(vec![req(&key)], true)
+                        .await
+                        .unwrap();
+                }
+                3..=6 => {
+                    let now = clock.now().timestamp_millis();
+                    let expected = expected_fetch(client, now).await;
+                    let request = client.fetch_next_request().await.unwrap();
+                    let key = request
+                        .as_ref()
+                        .map(|r| r["uniqueKey"].as_str().unwrap().to_string());
+                    assert_eq!(key, expected);
+                    fetched += request.is_some() as usize;
+                    held[who].extend(request);
+                }
+                7 | 8 if !held[who].is_empty() => {
+                    let index = random(held[who].len() as u64);
+                    let request = held[who].swap_remove(index);
+                    client.mark_request_as_handled(request).await.unwrap();
+                }
+                9 if !held[who].is_empty() => {
+                    let index = random(held[who].len() as u64);
+                    let request = held[who].swap_remove(index);
+                    let forefront = random(2) == 0;
+                    client.reclaim_request(request, forefront).await.unwrap();
+                }
+                10 if !held[who].is_empty() => {
+                    let request = &held[who][random(held[who].len() as u64)];
+                    let id = request["id"].as_str().unwrap();
+                    client
+                        .prolong_request_lock(id, chrono::Duration::milliseconds(50_000))
+                        .await
+                        .unwrap();
+                }
+                11 if random(4) == 0 => {
+                    clients[who] = open_shared(temp_dir.path(), &clock).await;
+                    held[who].clear();
+                }
+                // Advance in steps that never land a lock expiry (always
+                // 5 s off a multiple of 10 s) on the current instant.
+                _ => {
+                    let millis = [70_000, 250_000][random(2)];
+                    clock.advance(chrono::Duration::milliseconds(millis));
+                }
+            }
+
+            let now = clock.now().timestamp_millis();
+            for client in &clients {
+                assert_index_in_sync(client).await;
+                let (has_unlocked, has_pending) = {
+                    let inner = client.inner.lock().await;
+                    (
+                        !scan_and_sort_order(&inner, now).is_empty(),
+                        inner
+                            .requests
+                            .entries
+                            .values()
+                            .any(|e| e.order_no.is_some()),
+                    )
+                };
+                assert_eq!(client.is_empty().await, !has_unlocked);
+                assert_eq!(client.is_finished().await, !has_pending);
+            }
+        }
+        assert!(fetched > 50, "only {fetched} fetches returned a request");
     }
 }
