@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+<!-- git-cliff-unreleased-start -->
+## 0.2.3 - **not yet released**
+
+### ⚡ Performance
+
+- Keep an ordered index of pending requests in the request queue ([#84](https://github.com/apify/crawlee-storage/pull/84)) ([5abea7f](https://github.com/apify/crawlee-storage/commit/5abea7f802378ee930058e0f1ae97341a80e9e46)) by [@vladfrangu](https://github.com/vladfrangu)
+- Read request files concurrently when opening a request queue ([#85](https://github.com/apify/crawlee-storage/pull/85)) ([24c600c](https://github.com/apify/crawlee-storage/commit/24c600c10e35f2d20094ef8d4f78bc143a935262)) by [@vladfrangu](https://github.com/vladfrangu)
+
+
+<!-- git-cliff-unreleased-end -->
 ## [0.2.2](https://github.com/apify/crawlee-storage/releases/tag/v0.2.2) (2026-09-17)
 
 ### 🚀 Features
